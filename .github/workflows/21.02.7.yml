@@ -1,7 +1,9 @@
 name: 21.02.7
 
 on:
-  workflow_dispatch:
+ workflow_dispatch:
+ release:
+    types: [published]  
     
 jobs:
   download-and-release:
