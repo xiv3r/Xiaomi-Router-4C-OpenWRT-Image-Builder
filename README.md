@@ -29,9 +29,10 @@
 
 ## Installation
 - Use OpenwrtInvasion to install the breed bootloader
-  > Termux
+  > `Termux`
   - https://github.com/xiv3r/termux-openwrt-invasion
-  > PC
+
+  > `PC`
   - https://github.com/acecilia/OpenWRTInvasion
     
 - Flash the openwrt breed firmware in FW Update => Firmware
