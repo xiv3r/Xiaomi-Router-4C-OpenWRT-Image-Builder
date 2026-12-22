@@ -26,3 +26,12 @@
    - run
 
 => The firmware will be uploaded to repo release section.
+
+## Installation
+- Use OpenwrtInvasion to install the breed bootloader
+  > Termux
+  - https://github.com/xiv3r/termux-openwrt-invasion
+  > PC
+  - https://github.com/acecilia/OpenWRTInvasion
+    
+- Flash the openwrt breed firmware in FW Update => Firmware
