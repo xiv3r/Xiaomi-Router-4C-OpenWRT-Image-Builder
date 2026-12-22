@@ -6,6 +6,7 @@
   > From the bottom check this
   - ✓ Read and write permissions
   - ✓ Allow GitHub Actions to create and approve pull requests
+  - save
   
 => Go to Actions => build =>
  > Build consist of 2 patches option the official patch and imagebuilder select only one.
