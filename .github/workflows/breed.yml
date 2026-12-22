@@ -1,0 +1,317 @@
+name: Build Xiaomi 4C OpenWrt (Breed)
+
+# Place at: .github/workflows/build-xiaomi-4c-breed.yml
+# Compatible with OpenWrt 21.02 through 25.12.x (and future releases with the same
+# Xiaomi Mi Router 4C uImage + appended DTB + FWx0 layout).
+
+on:
+  workflow_dispatch:
+    inputs:
+      openwrt_version:
+        description: "OpenWrt release (e.g. 25.12.7, 24.10.5)"
+        default: "25.12.7"
+        required: true
+        type: string
+      mode:
+        description: "official-patch (fast, stock) or imagebuilder (custom packages/files)"
+        default: "imagebuilder"
+        required: true
+        type: choice
+        options:
+          - imagebuilder
+          - official-patch
+      packages:
+        description: "Extra/removed packages (ImageBuilder only; apk in 25.12+, opkg in <=24.10)"
+        default: ""
+        required: false
+        type: string
+      create_release:
+        description: "Publish a GitHub Release"
+        default: false
+        required: false
+        type: boolean
+  push:
+    tags: ["v*"]
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Configure build
+        id: cfg
+        env:
+          IN_VER: ${{ inputs.openwrt_version }}
+          IN_MODE: ${{ inputs.mode }}
+          IN_PKG: ${{ inputs.packages }}
+          IN_REL: ${{ inputs.create_release }}
+          REF_TYPE: ${{ github.ref_type }}
+          REF_NAME: ${{ github.ref_name }}
+        run: |
+          set -euo pipefail
+          if [[ "$REF_TYPE" == "tag" ]]; then
+            VER="${REF_NAME#v}"; MODE="imagebuilder"; REL="true"
+          else
+            VER="$IN_VER"; MODE="$IN_MODE"; REL="$IN_REL"
+          fi
+          [[ "$VER" =~ ^[0-9]+\.[0-9]+\.[0-9]+(-rc[0-9]+)?$ ]] || { echo "::error::Bad version: $VER"; exit 1; }
+          BASE="https://downloads.openwrt.org/releases/${VER}/targets/ramips/mt76x8"
+          SYS="openwrt-${VER}-ramips-mt76x8-xiaomi_mi-router-4c-squashfs-sysupgrade.bin"
+          OUT="openwrt-${VER}-ramips-mt76x8-xiaomi_mi-router-4c-breed-0x50000-factory-0x30000-squashfs-sysupgrade.bin"
+          {
+            echo "ver=$VER"; echo "mode=$MODE"; echo "rel=$REL"; echo "pkg=$IN_PKG"
+            echo "base=$BASE"; echo "sys=$SYS"; echo "out=$OUT"
+          } >> "$GITHUB_OUTPUT"
+
+      - name: Install tools
+        run: |
+          set -euo pipefail
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            build-essential ca-certificates curl file gawk gettext \
+            libncurses-dev python3 rsync unzip xz-utils zlib1g-dev zstd
+
+      - name: Fetch or build OpenWrt sysupgrade
+        env:
+          BASE: ${{ steps.cfg.outputs.base }}
+          VER: ${{ steps.cfg.outputs.ver }}
+          MODE: ${{ steps.cfg.outputs.mode }}
+          PKG: ${{ steps.cfg.outputs.pkg }}
+          SYS: ${{ steps.cfg.outputs.sys }}
+        run: |
+          set -euo pipefail
+          mkdir -p work out
+          curl -fsSL "${BASE}/sha256sums" -o work/sha256sums
+          check_sha() {
+            local file="$1" sum
+            sum="$(awk -v f="$file" '$2=="*"f || $2==f {print $1}' work/sha256sums)"
+            [[ -n "$sum" ]] || { echo "::error::$file not found in sha256sums"; exit 1; }
+            echo "$sum  work/$file" | sha256sum -c -
+          }
+
+          if [[ "$MODE" == "official-patch" ]]; then
+            curl -fsSL "${BASE}/${SYS}" -o "work/${SYS}"
+            check_sha "$SYS"
+          else
+            STEM="openwrt-imagebuilder-${VER}-ramips-mt76x8.Linux-x86_64"
+            if grep -q "${STEM}.tar.zst" work/sha256sums; then
+              ARCH="${STEM}.tar.zst"; TAR=(--zstd -xf)
+            elif grep -q "${STEM}.tar.xz" work/sha256sums; then
+              ARCH="${STEM}.tar.xz"; TAR=(-xJf)
+            else
+              echo "::error::ImageBuilder not found for ${VER}"; exit 1
+            fi
+            curl -fsSL "${BASE}/${ARCH}" -o "work/${ARCH}"
+            check_sha "$ARCH"
+            tar "${TAR[@]}" "work/${ARCH}" -C work
+            ARGS=(image "PROFILE=xiaomi_mi-router-4c")
+            [[ -n "$PKG" ]] && ARGS+=("PACKAGES=${PKG}")
+            [[ -d "${GITHUB_WORKSPACE}/files" ]] && ARGS+=("FILES=${GITHUB_WORKSPACE}/files")
+            make -C "work/${STEM}" "${ARGS[@]}"
+            cp "work/${STEM}/bin/targets/ramips/mt76x8/${SYS}" "work/${SYS}"
+          fi
+
+      - name: Patch image for Breed (firmware@0x50000, factory@0x30000)
+        env:
+          SYS: ${{ steps.cfg.outputs.sys }}
+          OUT: ${{ steps.cfg.outputs.out }}
+        run: |
+          set -euo pipefail
+          python3 - "work/${SYS}" "out/${OUT}" <<'PY'
+          import hashlib, json, lzma, struct, subprocess, sys, zlib
+          from pathlib import Path
+
+          FDT_MAGIC, UIMAGE_MAGIC, FW_MAGIC = 0xD00DFEED, 0x27051956, b"FWx0"
+          EB, FW_OFF, FW_LEN = 0x10000, 0x50000, 0xFB0000  # 16 MiB flash -> 0x50000..0x1000000
+
+          def a4(n): return (n + 3) & ~3
+          def crc_ui(b): return zlib.crc32(b) & 0xFFFFFFFF
+          def crc_fw(b): return (~zlib.crc32(b)) & 0xFFFFFFFF
+
+          def parse_fdt(buf):
+              magic, total, o_s, o_t, o_r, ver, lver, cpu, sz_t, sz_s = struct.unpack_from(">10I", buf)
+              assert magic == FDT_MAGIC and ver == 17 and total <= len(buf), "Unsupported FDT"
+              rsv = []
+              p = o_r
+              while True:
+                  a, s = struct.unpack_from(">QQ", buf, p); p += 16
+                  if a == 0 and s == 0: break
+                  rsv.append((a, s))
+              strs = buf[o_t : o_t + sz_t]
+              pos, end, stack, root = o_s, o_s + sz_s, [], None
+              while pos < end:
+                  (tok,) = struct.unpack_from(">I", buf, pos); pos += 4
+                  if tok == 1:
+                      z = buf.index(b"\0", pos)
+                      node = [buf[pos:z].decode("ascii"), [], []]  # [name, props, children]
+                      pos = a4(z + 1)
+                      if stack: stack[-1][2].append(node)
+                      else: root = node
+                      stack.append(node)
+                  elif tok == 2: stack.pop()
+                  elif tok == 3:
+                      ln, no = struct.unpack_from(">II", buf, pos); pos += 8
+                      name = strs[no : strs.index(b"\0", no)].decode("ascii")
+                      stack[-1][1].append((name, buf[pos : pos + ln]))
+                      pos = a4(pos + ln)
+                  elif tok == 9: break
+                  elif tok != 4: raise ValueError(f"Unknown FDT token {tok}")
+              assert root is not None and not stack, "Malformed FDT"
+              return (ver, lver, cpu, rsv, root)
+
+          def build_fdt(doc):
+              ver, lver, cpu, rsv, root = doc
+              sbuf, soff, dbuf = bytearray(), {}, bytearray()
+              def intern(s):
+                  if s not in soff:
+                      soff[s] = len(sbuf); sbuf.extend(s.encode("ascii") + b"\0")
+                  return soff[s]
+              def emit(node):
+                  dbuf.extend(struct.pack(">I", 1))
+                  nb = node[0].encode("ascii") + b"\0"
+                  dbuf.extend(nb + b"\0" * ((-len(nb)) % 4))
+                  for k, v in node[1]:
+                      dbuf.extend(struct.pack(">III", 3, len(v), intern(k)))
+                      dbuf.extend(v + b"\0" * ((-len(v)) % 4))
+                  for c in node[2]: emit(c)
+                  dbuf.extend(struct.pack(">I", 2))
+              emit(root); dbuf.extend(struct.pack(">I", 9))
+              rbuf = b"".join(struct.pack(">QQ", a, s) for a, s in rsv) + b"\0" * 16
+              o_s = 40 + len(rbuf)
+              hdr = struct.pack(">10I", FDT_MAGIC, o_s + len(dbuf) + len(sbuf),
+                                o_s, o_s + len(dbuf), 40, ver, lver, cpu, len(sbuf), len(dbuf))
+              return hdr + rbuf + bytes(dbuf) + bytes(sbuf)
+
+          def child(node, name):
+              ms = [c for c in node[2] if c[0] == name]
+              assert len(ms) == 1, f"Expected single node '{name}', got {len(ms)}"
+              return ms[0]
+
+          def prop(node, key):
+              return dict(node[1])[key]
+
+          orig = Path(sys.argv[1]).read_bytes()
+          hdr = bytearray(orig[:64])
+          magic, hcrc, _, ksize, load, ep, dcrc, os_, arch, typ, comp, _ = struct.unpack(">IIIIIIIbbbb32s", hdr)
+          assert magic == UIMAGE_MAGIC and (os_, arch, typ, comp) == (5, 5, 2, 3), "Not a legacy LZMA MIPS uImage"
+          kcomp = orig[64 : 64 + ksize]
+          hdr_z = bytearray(hdr); hdr_z[4:8] = b"\0\0\0\0"
+          assert crc_ui(hdr_z) == hcrc and crc_ui(kcomp) == dcrc, "Original uImage CRC mismatch"
+
+          sq_off = 64 + ksize
+          assert orig[sq_off : sq_off + 4] == b"hsqs", "Missing SquashFS after uImage"
+          sq_len = struct.unpack_from("<Q", orig, sq_off + 40)[0]
+          squashfs = orig[sq_off : sq_off + sq_len]
+
+          # Unwrap chained FWx0 trailers (e.g. typ=0 signature wrapping typ=1 metadata)
+          trailers, end = [], len(orig)
+          while end >= 16 and orig[end - 16 : end - 12] == FW_MAGIC:
+              _, crc, t_typ, t_pad, t_sz = struct.unpack(">4sIB3sI", orig[end - 16 : end])
+              assert crc_fw(orig[: end - 16]) == crc, f"Bad FWx0 CRC (type={t_typ})"
+              trailers.append((t_typ, t_pad, orig[end - t_sz : end - 16]))
+              end -= t_sz
+          meta = [t for t in trailers if t[0] == 1]
+          assert len(meta) == 1, f"Expected 1 FWx0 metadata trailer, found {len(meta)}"
+          json.loads(meta[0][2][8:].decode("ascii"))  # validate metadata JSON
+
+          # Decompress kernel and extract exact LZMA1 params
+          kraw = lzma.decompress(kcomp)
+          pbyte = kcomp[0]
+          lc, rem = pbyte % 9, pbyte // 9
+          lp, pb = rem % 5, rem // 5
+          dsize = struct.unpack_from("<I", kcomp, 1)[0]
+          assert struct.unpack_from("<Q", kcomp, 5)[0] == len(kraw), "LZMA size header mismatch"
+
+          dtb_off = kraw.rfind(struct.pack(">I", FDT_MAGIC))
+          assert dtb_off > 0 and dtb_off + struct.unpack_from(">I", kraw, dtb_off + 4)[0] == len(kraw), "Appended DTB not found"
+          vmlinux, doc = kraw[:dtb_off], parse_fdt(kraw[dtb_off:])
+
+          # Verify & patch Xiaomi 4C SPI partition table
+          parts = doc[4]
+          for seg in ("palmbus@10000000", "spi@b00", "flash@0", "partitions"):
+              parts = child(parts, seg)
+          fac = child(parts, "partition@30000")
+          fw = child(parts, "partition@160000")
+          assert prop(fac, "label") == b"factory\0" and prop(fac, "reg") == struct.pack(">II", 0x30000, 0x10000)
+          assert prop(fw, "label") == b"firmware\0" and prop(fw, "reg") == struct.pack(">II", 0x160000, 0xEA0000)
+          assert prop(fw, "compatible") == b"denx,uimage\0"
+
+          keep = [c for c in parts[2] if struct.unpack(">I", prop(c, "reg")[:4])[0] < FW_OFF]
+          assert [c[0] for c in keep] == ["partition@0", "partition@20000", "partition@30000", "partition@40000"]
+          fw[0] = "partition@50000"
+          fw[1] = [(k, struct.pack(">II", FW_OFF, FW_LEN) if k == "reg" else v) for k, v in fw[1]]
+          parts[2] = keep + [fw]
+
+          new_dtb = build_fdt(doc)
+          assert len(new_dtb) <= len(kraw) - dtb_off, "Patched DTB unexpectedly grew"
+          new_kraw = vmlinux + new_dtb
+
+          # Recompress with the same LZMA1 parameters and explicit LE64 size
+          xz_opt = f"--lzma1=preset=9,lc={lc},lp={lp},pb={pb},dict={dsize}"
+          kc = subprocess.run(["xz", "--format=lzma", xz_opt, "-c"], input=new_kraw, capture_output=True, check=True).stdout
+          new_kcomp = kc[:5] + struct.pack("<Q", len(new_kraw)) + kc[13:]
+          assert lzma.decompress(new_kcomp) == new_kraw, "LZMA round-trip mismatch"
+          assert subprocess.run(["xz", "--format=lzma", "-t"], input=new_kcomp, capture_output=True).returncode == 0
+
+          # Update uImage header and rebuild image + FWx0 metadata trailer
+          struct.pack_into(">I", hdr, 12, len(new_kcomp))
+          struct.pack_into(">I", hdr, 24, crc_ui(new_kcomp))
+          struct.pack_into(">I", hdr, 4, 0)
+          struct.pack_into(">I", hdr, 4, crc_ui(hdr))
+
+          out = bytearray(hdr) + new_kcomp + squashfs
+          eof = (len(out) + EB - 1) & ~(EB - 1)
+          out.extend(b"\xff" * (eof - len(out)))
+          out.extend(b"\xde\xad\xc0\xde")
+
+          # Re-append FWx0 metadata trailer (stale typ=0 signatures are intentionally dropped)
+          t_typ, t_pad, t_data = meta[0]
+          out.extend(t_data)
+          out.extend(struct.pack(">4sIB3sI", FW_MAGIC, crc_fw(out), t_typ, t_pad, len(t_data) + 16))
+          assert len(out) <= FW_LEN, f"Image exceeds 0x{FW_LEN:x}: {len(out)} B"
+
+          Path(sys.argv[2]).write_bytes(out)
+          dropped = len(trailers) - 1
+          print(f"OK: {len(out)} B | MD5={hashlib.md5(out).hexdigest()} | SHA256={hashlib.sha256(out).hexdigest()} | overlay=0x{FW_OFF+eof:x}..0x1000000 ({(0x1000000-FW_OFF-eof)/1024/1024:.2f} MiB) | dropped_sig_trailers={dropped}")
+          PY
+
+      - name: Checksums and release notes
+        env:
+          OUT: ${{ steps.cfg.outputs.out }}
+          VER: ${{ steps.cfg.outputs.ver }}
+        run: |
+          set -euo pipefail
+          (cd out && sha256sum "$OUT" > "${OUT}.sha256" && md5sum "$OUT" > "${OUT}.md5")
+          cat <<EOF > out/FLASH_NOTES.txt
+          Xiaomi Mi Router 4C (R4CM) - OpenWrt ${VER} (Breed 0x50000)
+          1. Back up Full Flash, Bootloader, and EEPROM (factory at 0x30000) first.
+          2. Breed -> Firmware Update -> Firmware: upload ${OUT} with layout Generic / 公版 (0x50000).
+             Leave Bootloader and EEPROM unchecked (Generic EEPROM is 0x40000, not 0x30000).
+          3. Do NOT store Breed env vars at 0x30000. Set autoboot to boot flash 0x50000 if customized.
+          4. Do NOT flash unmodified official OpenWrt via LuCI/sysupgrade over this layout.
+          EOF
+          {
+            echo "**File:** \`${OUT}\`"
+            echo "**MD5:** \`$(awk '{print $1}' "out/${OUT}.md5")\`"
+            echo "**SHA-256:** \`$(awk '{print $1}' "out/${OUT}.sha256")\`"
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: xiaomi-4c-openwrt-${{ steps.cfg.outputs.ver }}-breed
+          path: out/*
+          retention-days: 30
+
+      - if: steps.cfg.outputs.rel == 'true'
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ github.ref_type == 'tag' && github.ref_name || format('v{0}-breed-{1}', steps.cfg.outputs.ver, github.run_number) }}
+          name: "Xiaomi 4C OpenWrt ${{ steps.cfg.outputs.ver }} (Breed 0x50000)"
+          body_path: out/FLASH_NOTES.txt
+          files: out/*
