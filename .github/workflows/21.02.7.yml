@@ -2,10 +2,6 @@ name: 21.02.7
 
 on:
   workflow_dispatch:
-  release:
-    types: [published]
-  schedule:
-    - cron: "0 0 * * 0"
     
 jobs:
   download-and-release:
@@ -13,7 +9,7 @@ jobs:
     
     steps:
     - name: Checkout repository
-      uses: actions/checkout@v5
+      uses: actions/checkout@v7
       with:
         fetch-depth: 0
 
@@ -25,13 +21,13 @@ jobs:
         mkdir -p downloads
         cd downloads
         
-        wget https://archive.openwrt.org/releases/21.02.7/targets/ramips/mt76x8/openwrt-imagebuilder-21.02.7-ramips-mt76x8.Linux-x86_64.tar.xz
+        wget https://downloads.openwrt.org/releases/21.02.7/targets/ramips/mt76x8/openwrt-imagebuilder-21.02.7-ramips-mt76x8.Linux-x86_64.tar.xz
         tar -xf openwrt-imagebuilder-*.tar.xz
         
         cd openwrt-imagebuilder-*/
         sed -i 's/disabled/okay/g' target/linux/ramips/dts/mt7628an_xiaomi_mi-router-4c.dts
         
-        make image PROFILE="xiaomi_mi-router-4c" PACKAGES="base-files busybox ca-bundle dnsmasq dropbear firewall fstools ip6tables iptables kmod-gpio-button-hotplug kmod-ipt-offload kmod-leds-gpio kmod-mt7603 libc libgcc libustream-wolfssl logd mtd netifd odhcp6c odhcpd-ipv6only opkg ppp ppp-mod-pppoe procd swconfig uci uclient-fetch urandom-seed urngd wpad-basic-wolfssl uboot-envtools luci kmod-mt76 kmod-mtd-rw zram-swap nano"
+        make image PROFILE="xiaomi_mi-router-4c" PACKAGES="base-files busybox ca-bundle dnsmasq dropbear firewall fstools ip6tables iptables kmod-gpio-button-hotplug kmod-ipt-offload kmod-leds-gpio kmod-mt7603 libc libgcc libustream-wolfssl logd mtd netifd odhcp6c odhcpd-ipv6only opkg ppp ppp-mod-pppoe procd swconfig uci uclient-fetch urandom-seed urngd wpad-basic-wolfssl uboot-envtools luci luci-app-attendedsysupgrade"
         
     - name: Determine release tag
       id: get_tag
