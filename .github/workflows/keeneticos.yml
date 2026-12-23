@@ -57,7 +57,7 @@ jobs:
       version: ${{ steps.discover.outputs.version }}
       tag: ${{ steps.discover.outputs.tag }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
 
       - uses: actions/setup-python@v5
         with:
@@ -100,7 +100,7 @@ jobs:
     if: needs.check.outputs.should_build == 'true'
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
 
       - uses: actions/setup-python@v5
         with:
@@ -167,7 +167,7 @@ jobs:
           EOF
 
       - name: Upload firmware artifacts
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: xiaomi-4c-${{ steps.build.outputs.version }}
           retention-days: 90
@@ -181,7 +181,7 @@ jobs:
         if: >-
           (github.event_name == 'schedule') ||
           (github.event_name == 'workflow_dispatch' && inputs.create_release == true)
-        uses: softprops/action-gh-release@v2
+        uses: softprops/action-gh-release@v3
         with:
           tag_name: ${{ steps.build.outputs.tag }}
           name: "Xiaomi 4C — KeeneticOS ${{ steps.build.outputs.title }} (${{ steps.build.outputs.version }})"
