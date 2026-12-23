@@ -61,7 +61,7 @@ jobs:
     steps:
       - uses: actions/checkout@v7
 
-      - uses: actions/setup-python@v5
+      - uses: actions/setup-python@v6
         with:
           python-version: "3.12"
 
@@ -105,22 +105,27 @@ jobs:
     steps:
       - uses: actions/checkout@v7
 
-      - uses: actions/setup-python@v5
+      - uses: actions/setup-python@v6
         with:
           python-version: "3.12"
 
       - name: Install build & verification tools
         run: |
           sudo apt-get update -qq
-          sudo apt-get install -y -qq squashfs-tools binutils nodejs
-          HELP="$(mksquashfs -help 2>&1 || true)"
+          PKGS=(squashfs-tools binutils)
+          if ! command -v node >/dev/null 2>&1; then
+            PKGS+=(nodejs)
+          fi
+          sudo apt-get install -y -qq "${PKGS[@]}"
+          # Works on both squashfs-tools 4.6.x (-help) and 4.7.x (-help-all)
+          HELP="$(mksquashfs -help-all 2>&1 || mksquashfs -help 2>&1 || true)"
           grep -Fq -- "-pf" <<<"$HELP"
           grep -Fq -- "-xattrs" <<<"$HELP"
           VER="$(mksquashfs -version 2>&1)"
           printf 'squashfs-tools version: %s\n' "${VER%%$'\n'*}"
 
       - name: Cache Project Athens reference image
-        uses: actions/cache@v4
+        uses: actions/cache@v5
         with:
           path: .cache/fw/Xiaomi_4C_5.2_Beta_5.bin
           key: x4c-ref-1f2847ed084d027e9c1b2a2bbe44c148
