@@ -41,7 +41,7 @@ on:
     - cron: "0 6 * * 1"
 
 permissions:
-  contents: write
+  contents: read
 
 concurrency:
   group: xiaomi4c-rebuild
@@ -51,6 +51,8 @@ jobs:
   check:
     name: Check for target KN-2212 release
     runs-on: ubuntu-latest
+    permissions:
+      contents: read
     outputs:
       should_build: ${{ steps.decide.outputs.should_build }}
       url: ${{ steps.discover.outputs.url }}
@@ -81,7 +83,6 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           TAG: ${{ steps.discover.outputs.tag }}
           FORCE: ${{ inputs.force_rebuild || 'false' }}
-          EVENT_NAME: ${{ github.event_name }}
         run: |
           if [ "$FORCE" = "true" ]; then
             echo "should_build=true" >> "$GITHUB_OUTPUT"
@@ -99,6 +100,8 @@ jobs:
     needs: check
     if: needs.check.outputs.should_build == 'true'
     runs-on: ubuntu-latest
+    permissions:
+      contents: write
     steps:
       - uses: actions/checkout@v7
 
@@ -110,8 +113,11 @@ jobs:
         run: |
           sudo apt-get update -qq
           sudo apt-get install -y -qq squashfs-tools binutils nodejs
-          mksquashfs -help 2>&1 | grep -q -- "-pf"
-          echo "squashfs-tools version: $(mksquashfs -version | head -n 1)"
+          HELP="$(mksquashfs -help 2>&1 || true)"
+          grep -Fq -- "-pf" <<<"$HELP"
+          grep -Fq -- "-xattrs" <<<"$HELP"
+          VER="$(mksquashfs -version 2>&1)"
+          printf 'squashfs-tools version: %s\n' "${VER%%$'\n'*}"
 
       - name: Cache Project Athens reference image
         uses: actions/cache@v4
@@ -185,7 +191,7 @@ jobs:
         with:
           tag_name: ${{ steps.build.outputs.tag }}
           name: "Xiaomi 4C — KeeneticOS ${{ steps.build.outputs.title }} (${{ steps.build.outputs.version }})"
-          prerelease: ${{ (inputs.channel || 'stable') != 'stable' }}
+          prerelease: ${{ steps.build.outputs.sandbox != 'stable' }}
           body: |
             Unofficial, unsigned rebuild of official KN-2212 KeeneticOS `${{ steps.build.outputs.version }}` for Xiaomi Mi Router 4C, using Project Athens' `Xiaomi_4C_5.2_Beta_5.bin` as the hardware port reference.
 
