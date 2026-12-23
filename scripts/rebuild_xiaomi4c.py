@@ -485,9 +485,12 @@ def patch_main_js(stage: Path) -> Path:
 def extract_sqfs(sq_path: Path, out_dir: Path, unsquashfs: str) -> None:
     if out_dir.exists():
         shutil.rmtree(out_dir)
-    # Ignore non-zero return caused by non-root mknod (restored via pseudo-file)
+    # -no-xattrs prevents duplicate xattr FATAL ERROR in mksquashfs on xattr-capable
+    # filesystems (e.g. ext4 on GitHub ubuntu-latest); xattrs are re-applied cleanly
+    # from the source SquashFS via dump_pf_text() + mksquashfs -pf.
+    # Ignore non-zero return caused by non-root mknod (restored via pseudo-file).
     subprocess.run(
-        [unsquashfs, "-f", "-no-progress", "-d", str(out_dir), str(sq_path)],
+        [unsquashfs, "-f", "-no-xattrs", "-no-progress", "-d", str(out_dir), str(sq_path)],
         stdout=subprocess.DEVNULL,
         stderr=subprocess.DEVNULL,
         check=False,
