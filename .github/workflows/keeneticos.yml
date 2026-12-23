@@ -1,0 +1,207 @@
+name: Rebuild Xiaomi 4C KeeneticOS Firmware
+
+on:
+  workflow_dispatch:
+    inputs:
+      channel:
+        description: "KN-2212 release channel to auto-discover (ignored if target_url is set)"
+        required: true
+        type: choice
+        default: stable
+        options:
+          - stable
+          - preview
+          - draft
+      target_url:
+        description: "Optional explicit official KN-2212 .bin URL (leave blank to auto-discover latest)"
+        required: false
+        type: string
+        default: ""
+      block_size:
+        description: "SquashFS XZ block size (524288 recommended for 0xB80000 headroom)"
+        required: true
+        type: choice
+        default: "524288"
+        options:
+          - "524288"
+          - "1048576"
+          - "262144"
+      create_release:
+        description: "Publish a GitHub Release when a new build succeeds"
+        required: false
+        type: boolean
+        default: true
+      force_rebuild:
+        description: "Rebuild even if a GitHub Release tag already exists for this version"
+        required: false
+        type: boolean
+        default: false
+  schedule:
+    # Weekly check for newer stable KN-2212 releases (Mondays 06:00 UTC)
+    - cron: "0 6 * * 1"
+
+permissions:
+  contents: write
+
+concurrency:
+  group: xiaomi4c-rebuild
+  cancel-in-progress: false
+
+jobs:
+  check:
+    name: Check for target KN-2212 release
+    runs-on: ubuntu-latest
+    outputs:
+      should_build: ${{ steps.decide.outputs.should_build }}
+      url: ${{ steps.discover.outputs.url }}
+      version: ${{ steps.discover.outputs.version }}
+      tag: ${{ steps.discover.outputs.tag }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Discover target KN-2212 firmware
+        id: discover
+        env:
+          INPUT_CHANNEL: ${{ inputs.channel || 'stable' }}
+          INPUT_TARGET_URL: ${{ inputs.target_url || '' }}
+        run: |
+          ARGS=(--check-only --channel "$INPUT_CHANNEL" --github-output "$GITHUB_OUTPUT")
+          if [ -n "$INPUT_TARGET_URL" ]; then
+            ARGS+=(--target-url "$INPUT_TARGET_URL")
+          fi
+          python3 scripts/rebuild_xiaomi4c.py "${ARGS[@]}"
+
+      - name: Check whether release tag already exists
+        id: decide
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ steps.discover.outputs.tag }}
+          FORCE: ${{ inputs.force_rebuild || 'false' }}
+          EVENT_NAME: ${{ github.event_name }}
+        run: |
+          if [ "$FORCE" = "true" ]; then
+            echo "should_build=true" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          if gh release view "$TAG" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            echo "Release $TAG already exists — skipping rebuild."
+            echo "should_build=false" >> "$GITHUB_OUTPUT"
+          else
+            echo "should_build=true" >> "$GITHUB_OUTPUT"
+          fi
+
+  build:
+    name: Patch, rebuild, and verify Xiaomi 4C image
+    needs: check
+    if: needs.check.outputs.should_build == 'true'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install build & verification tools
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq squashfs-tools binutils nodejs
+          mksquashfs -help 2>&1 | grep -q -- "-pf"
+          echo "squashfs-tools version: $(mksquashfs -version | head -n 1)"
+
+      - name: Cache Project Athens reference image
+        uses: actions/cache@v4
+        with:
+          path: .cache/fw/Xiaomi_4C_5.2_Beta_5.bin
+          key: x4c-ref-1f2847ed084d027e9c1b2a2bbe44c148
+
+      - name: Build and verify firmware
+        id: build
+        env:
+          TARGET_URL: ${{ needs.check.outputs.url }}
+          BLOCK_SIZE: ${{ inputs.block_size || '524288' }}
+        run: |
+          python3 scripts/rebuild_xiaomi4c.py \
+            --target-url "$TARGET_URL" \
+            --block-size "$BLOCK_SIZE" \
+            --out-dir dist \
+            --github-output "$GITHUB_OUTPUT"
+
+      - name: Write workflow summary
+        env:
+          OUTPUT_FILE: ${{ steps.build.outputs.output_file }}
+          VERSION: ${{ steps.build.outputs.version }}
+          TITLE: ${{ steps.build.outputs.title }}
+          SOURCE_URL: ${{ steps.build.outputs.source_url }}
+          MD5: ${{ steps.build.outputs.md5 }}
+          SHA256: ${{ steps.build.outputs.sha256 }}
+          SQ_BYTES: ${{ steps.build.outputs.squashfs_bytes }}
+          SQ_HEADROOM: ${{ steps.build.outputs.squashfs_headroom }}
+          SQ_BS: ${{ steps.build.outputs.squashfs_block_size }}
+          UIMG_HEADROOM: ${{ steps.build.outputs.uimage_headroom }}
+          DEV_NODES: ${{ steps.build.outputs.dev_nodes_verified }}
+          XATTRS: ${{ steps.build.outputs.xattrs_preserved }}
+          COMPS: ${{ steps.build.outputs.components_kept }}
+          KERNEL: ${{ steps.build.outputs.kernel }}
+          MAIN_JS: ${{ steps.build.outputs.main_js_patched }}
+        run: |
+          cat >> "$GITHUB_STEP_SUMMARY" <<EOF
+          ## Xiaomi 4C — KeeneticOS $TITLE (\`$VERSION\`)
+
+          > **Unsigned unofficial rebuild.** Do not flash via Beta 5 Web UI. Use **Breed bootloader → Upgrade → Generic → Firmware** (or KeenKit). Always back up full flash + EEPROM first.
+
+          | Field | Value |
+          |---|---|
+          | File | \`$OUTPUT_FILE\` (\`13,631,548\` B / \`0xd0003c\`) |
+          | Source KN-2212 | $SOURCE_URL |
+          | MD5 | \`$MD5\` |
+          | SHA-256 | \`$SHA256\` |
+          | Kernel | \`$KERNEL\` (uImage headroom: \`$UIMG_HEADROOM\` B) |
+          | SquashFS | \`$SQ_BYTES\` B (bs=\`$SQ_BS\`, headroom: \`$SQ_HEADROOM\` B) |
+          | Verified metadata | \`$DEV_NODES\` \`/dev\` nodes, \`$XATTRS\` xattrs, \`$COMPS\` components |
+          | Patched JS | \`$MAIN_JS\` |
+          EOF
+
+      - name: Upload firmware artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: xiaomi-4c-${{ steps.build.outputs.version }}
+          retention-days: 90
+          path: |
+            dist/*.bin
+            dist/*.md5
+            dist/*.sha256
+            dist/build-info.json
+
+      - name: Create GitHub Release
+        if: >-
+          (github.event_name == 'schedule') ||
+          (github.event_name == 'workflow_dispatch' && inputs.create_release == true)
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ steps.build.outputs.tag }}
+          name: "Xiaomi 4C — KeeneticOS ${{ steps.build.outputs.title }} (${{ steps.build.outputs.version }})"
+          prerelease: ${{ (inputs.channel || 'stable') != 'stable' }}
+          body: |
+            Unofficial, unsigned rebuild of official KN-2212 KeeneticOS `${{ steps.build.outputs.version }}` for Xiaomi Mi Router 4C, using Project Athens' `Xiaomi_4C_5.2_Beta_5.bin` as the hardware port reference.
+
+            ### Checksums
+            - **File:** `${{ steps.build.outputs.output_file }}` (`13,631,548` B / `0xd0003c`)
+            - **MD5:** `${{ steps.build.outputs.md5 }}`
+            - **SHA-256:** `${{ steps.build.outputs.sha256 }}`
+            - **SquashFS:** `${{ steps.build.outputs.squashfs_bytes }}` B (`-b ${{ steps.build.outputs.squashfs_block_size }}`, `${{ steps.build.outputs.squashfs_headroom }}` B free in `0xb80000`)
+
+            ### Flashing Warning
+            - This image is **unsigned** — updating from Beta 5 Web UI will fail signature verification.
+            - Flash via **Breed bootloader → Upgrade → Generic → Firmware** (back up full SPI flash + EEPROM first).
+            - Do **not** install official KeeneticOS updates directly.
+            - Automated checks verify layout, CRCs, device nodes, modes, xattrs, kernel symbols, and JS/JSON/XML syntax only — images are **not** boot-tested on hardware.
+          files: |
+            dist/*.bin
+            dist/*.md5
+            dist/*.sha256
+            dist/build-info.json
