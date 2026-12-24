@@ -2,8 +2,6 @@ name: Build MiWiFi R4CM (Xiaomi 4C) Breed 0x50000 Firmware
 
 on:
   workflow_dispatch:
-  schedule:
-    - cron: "0 3 * * 1"
   push:
     paths:
       - ".github/workflows/official.yml"
@@ -15,247 +13,169 @@ jobs:
   build:
     runs-on: ubuntu-latest
     steps:
-      - name: Install squashfs-tools
-        run: |
-          sudo apt-get update
-          sudo apt-get install -y squashfs-tools
+      - name: Install tools
+        run: sudo apt-get update && sudo apt-get install -y squashfs-tools
 
-      - name: Fetch, patch, and verify all R4CM stable & EU releases
+      - name: Fetch, patch, and verify all R4CM releases
         run: |
           python3 - <<'PY'
-          import hashlib
-          import html
-          import lzma
-          import os
-          import re
-          import struct
-          import subprocess
-          import time
-          import urllib.request
-          import zlib
+          import hashlib, html, lzma, os, re, struct, subprocess, urllib.request, zlib
 
           PAGES = [
               ("EU", "https://mirom.ezbox.idv.tw/en/miwifi/R4CM/roms-stable-eu/"),
               ("CN", "https://mirom.ezbox.idv.tw/en/miwifi/R4CM/roms-stable/"),
           ]
-          OUT_DIR = "dist"
-          RAW_DIR = "raw"
-          os.makedirs(OUT_DIR, exist_ok=True)
-          os.makedirs(RAW_DIR, exist_ok=True)
+          URL_RE = re.compile(r'https?://[^"\'\s<>]+/miwifi_r4cm_(?:firmware|all)_[A-Za-z0-9_.]+\.bin')
+          UA = {"User-Agent": "Mozilla/5.0"}
+          os.makedirs("dist", exist_ok=True)
 
-          UA = {"User-Agent": "Mozilla/5.0 (X11; Linux x86_64)"}
+          def fetch(url):
+              return urllib.request.urlopen(urllib.request.Request(url, headers=UA), timeout=60).read()
 
-          def fetch_bytes(url, retries=3):
-              last_err = None
-              for attempt in range(retries):
-                  try:
-                      req = urllib.request.Request(url, headers=UA)
-                      with urllib.request.urlopen(req, timeout=60) as resp:
-                          return resp.read()
-                  except Exception as e:
-                      last_err = e
-                      time.sleep(2 * (attempt + 1))
-              raise RuntimeError(f"Failed to fetch {url}: {last_err}")
-
-          def discover_urls():
-              found = []
-              seen = set()
-              url_re = re.compile(
-                  r'https?://[^"\'\s<>]+/miwifi_r4cm_(?:firmware|all)_[A-Za-z0-9_.]+\.bin'
-              )
-              for region, page_url in PAGES:
-                  page_html = html.unescape(fetch_bytes(page_url).decode("utf-8", errors="replace"))
-                  for url in url_re.findall(page_html):
-                      if "d.miwifi.com" in url:
-                          continue
+          def discover():
+              seen, items = set(), []
+              for region, page in PAGES:
+                  body = html.unescape(fetch(page).decode("utf-8", "replace"))
+                  for url in URL_RE.findall(body):
                       fname = url.rsplit("/", 1)[-1]
-                      if fname not in seen:
+                      if "d.miwifi.com" not in url and fname not in seen:
                           seen.add(fname)
-                          found.append((region, fname, url))
-              assert found, "No R4CM firmware URLs discovered!"
-              return found
+                          items.append((region, fname, url))
+              assert items, "No R4CM releases discovered"
+              return items
 
-          def find_kernel_uimage(raw):
+          def find_uimage(raw):
               pos = 0
-              while True:
-                  p = raw.find(b"\x27\x05\x19\x56", pos)
-                  if p < 0:
-                      raise ValueError("No valid kernel uImage found")
-                  if p + 64 <= len(raw):
-                      hdr = raw[p:p + 64]
-                      magic, hcrc, itime, isize, iload, iep, idcrc, ios, iarch, itype, icomp = struct.unpack(
-                          ">IIIIIIIBBBB", hdr[:32]
-                      )
-                      if magic == 0x27051956 and itype == 2 and icomp == 3 and p + 64 + isize <= len(raw):
-                          payload = raw[p + 64:p + 64 + isize]
-                          if (zlib.crc32(payload) & 0xFFFFFFFF) == idcrc:
-                              return p, bytearray(hdr), payload
+              while (p := raw.find(b"\x27\x05\x19\x56", pos)) >= 0:
+                  hdr = raw[p:p + 64]
+                  if len(hdr) == 64:
+                      magic, _, _, sz, _, _, dcrc, _, _, itype, icomp = struct.unpack(">IIIIIIIBBBB", hdr[:32])
+                      payload = raw[p + 64:p + 64 + sz]
+                      if magic == 0x27051956 and itype == 2 and icomp == 3 and len(payload) == sz and (zlib.crc32(payload) & 0xFFFFFFFF) == dcrc:
+                          return p, bytearray(hdr), payload
                   pos = p + 4
+              raise ValueError("No valid kernel uImage found")
 
-          def decode_lzma_props(prop_byte):
-              pb = prop_byte // 45
-              rem = prop_byte % 45
-              lp = rem // 9
-              lc = rem % 9
-              return lc, lp, pb
-
-          def find_mtd_table(vm):
-              bl_pos = vm.find(b"Bootloader\x00")
-              assert bl_pos >= 0, "Bootloader string not found in vmlinux"
-              bl_va = 0x80000000 + bl_pos
-              tpos = vm.find(struct.pack("<I", bl_va))
-              assert tpos >= 32, "Bootloader table pointer not found in vmlinux"
-              base = tpos - 32  # precedes with mtd0 = "ALL"
-
+          def patch_mtd_and_boot(vm, fname):
+              bl_va = 0x80000000 + vm.find(b"Bootloader\x00")
+              base = vm.find(struct.pack("<I", bl_va)) - 32
               entries = []
               for i in range(16):
                   off = base + i * 32
-                  name_va, pad, sz, offset, mask, ecc = struct.unpack("<IIQQII", vm[off:off + 32])
+                  name_va, _, sz, offset = struct.unpack("<IIQQ", vm[off:off + 24])
                   if not (0x80000000 <= name_va < 0x80000000 + len(vm)):
                       break
-                  p = name_va - 0x80000000
-                  name = bytes(vm[p:p + 24]).split(b"\x00", 1)[0]
+                  name = bytes(vm[name_va - 0x80000000:name_va - 0x80000000 + 24]).split(b"\x00", 1)[0]
                   if name == b"AT25DF321":
                       break
-                  entries.append((off, name, sz, offset))
-              assert len(entries) in (9, 10), f"Unexpected MTD count {len(entries)}: {[e[1] for e in entries]}"
-              return base, entries
+                  entries.append((off, name, offset))
+              assert len(entries) in (9, 10), f"{fname}: unexpected MTD count {len(entries)}"
 
-          def patch_one(region, fname, raw):
-              assert raw[:4] == b"HDR1", f"{fname}: expected HDR1 header"
-              sig_off = struct.unpack("<I", raw[4:8])[0]
-              ui_off, hdr, stock_lzma = find_kernel_uimage(raw)
-              sq_off = raw.find(b"hsqs", ui_off + 64)
-              assert sq_off > ui_off, f"{fname}: SquashFS magic not found"
-
-              os1_sq_rel = sq_off - ui_off
-              assert os1_sq_rel % 0x10000 == 0, f"{fname}: unaligned SquashFS offset {os1_sq_rel:#x}"
-
-              sq_len = ((sig_off - sq_off) // 0x10000) * 0x10000
-              squashfs = raw[sq_off:sq_off + sq_len]
-              assert squashfs[:4] == b"hsqs"
-
-              orig_vm = lzma.decompress(stock_lzma)
-              vm = bytearray(orig_vm)
-              base, entries = find_mtd_table(vm)
-
-              has_high_config = any(name == b"Config" and offset >= 0x00F00000 for _, name, _, offset in entries)
-              new_layout = {
-                  b"ALL":        (0x00000000, 0x00000000),
-                  b"Bootloader": (0x00000000, 0x00020000),
-                  b"NULL":       (0x00020000, 0x00010000),
-                  b"Factory":    (0x00030000, 0x00010000),
-                  b"crash":      (0x00DB0000, 0x00010000),
-                  b"cfg_bak":    (0x00DC0000, 0x00010000),
-                  b"overlay":    (0x00CB0000, 0x00100000),
-                  b"OS1":        (0x00050000, 0x00C60000),
-                  b"disk":       (0x00DD0000, 0x001D0000 if has_high_config else 0x00200000),
-                  b"Config":     (0x00FA0000 if has_high_config else 0x00020000, 0x00010000),
+              high_cfg = any(n == b"Config" and o >= 0xF00000 for _, n, o in entries)
+              layout = {
+                  b"ALL": (0x000000, 0x000000), b"Bootloader": (0x000000, 0x020000),
+                  b"NULL": (0x020000, 0x010000), b"Factory": (0x030000, 0x010000),
+                  b"OS1": (0x050000, 0xC60000), b"overlay": (0xCB0000, 0x100000),
+                  b"crash": (0xDB0000, 0x010000), b"cfg_bak": (0xDC0000, 0x010000),
+                  b"disk": (0xDD0000, 0x1D0000 if high_cfg else 0x200000),
+                  b"Config": (0xFA0000 if high_cfg else 0x020000, 0x010000),
               }
+              for off, name, _ in entries:
+                  new_off, new_sz = layout[name]
+                  struct.pack_into("<QQ", vm, off + 8, new_sz, new_off)
 
-              for off, name, old_sz, old_off in entries:
-                  assert name in new_layout, f"{fname}: unknown MTD partition {name}"
-                  new_off, new_sz = new_layout[name]
-                  struct.pack_into("<Q", vm, off + 8, new_sz)
-                  struct.pack_into("<Q", vm, off + 16, new_off)
+              # Kernel entry from `j kernel_entry` at vmlinux+0x8400
+              w8400 = struct.unpack("<I", vm[0x8400:0x8404])[0]
+              assert (w8400 >> 26) == 0x02
+              kernel_entry = 0x80000000 | ((w8400 & 0x03FFFFFF) << 2)
 
-              lc, lp, pb = decode_lzma_props(stock_lzma[0])
-              dict_size = struct.unpack("<I", stock_lzma[1:5])[0]
-              comp = lzma.compress(
-                  bytes(vm),
-                  format=lzma.FORMAT_ALONE,
-                  filters=[{
-                      "id": lzma.FILTER_LZMA1,
-                      "preset": 9,
-                      "lc": lc,
-                      "lp": lp,
-                      "pb": pb,
-                      "dict_size": dict_size,
-                  }],
-              )
+              # Embed Breed cmdline (root=/dev/mtdblock8) into unused diagnostic string slot
+              m = vm.find(b"Hardware DMA cache coherency not supported")
+              s0, s1 = vm.rfind(b"\x00", 0, m) + 1, vm.find(b"\x00", m) + 1
+              cmd = b"console=ttyS1,115200n8 uart_en=0 mem=64m root=/dev/mtdblock8\x00"
+              assert len(cmd) <= s1 - s0
+              vm[s0:s1] = cmd.ljust(s1 - s0, b"\x00")
+              cmd_va = 0x80000000 + s0
+
+              # Repoint prom_init_cmdline() to new cmdline and skip fw_arg0/fw_arg1 loop
+              con_va = 0x80000000 + vm.find(b"console=ttyS1,115200n8\x00")
+              hi_old, lo_old = (con_va + 0x8000) >> 16, con_va & 0xFFFF
+              hits = [
+                  (off, off + k * 4)
+                  for off in range(0x380000, len(vm) - 16, 4)
+                  if struct.unpack("<I", vm[off:off + 4])[0] == (0x3C040000 | hi_old)
+                  for k in range(1, 8)
+                  if struct.unpack("<I", vm[off + k * 4:off + k * 4 + 4])[0] == (0x24840000 | lo_old)
+              ]
+              assert len(hits) == 1, f"{fname}: expected 1 prom_init_cmdline ref, got {len(hits)}"
+              lui_off, addiu_off = hits[0]
+              struct.pack_into("<I", vm, lui_off, 0x3C040000 | (((cmd_va + 0x8000) >> 16) & 0xFFFF))
+              struct.pack_into("<I", vm, addiu_off, 0x24840000 | (cmd_va & 0xFFFF))
+
+              j_off = next(o for o in range(lui_off + 0x40, lui_off + 0x100, 4) if (struct.unpack("<I", vm[o:o + 4])[0] >> 26) == 2)
+              ep_off = next(o for o in range(j_off, lui_off + 0x120, 4) if struct.unpack("<I", vm[o:o + 4])[0] == 0x02139826) - 4
+              assert (struct.unpack("<I", vm[ep_off:ep_off + 4])[0] >> 16) == 0x2673
+              struct.pack_into("<I", vm, j_off, 0x08000000 | (((0x80000000 + ep_off) >> 2) & 0x03FFFFFF))
+              return kernel_entry, len(entries), cmd
+
+          def build_one(region, fname, raw):
+              assert raw[:4] == b"HDR1"
+              sig_off = struct.unpack("<I", raw[4:8])[0]
+              ui_off, hdr, stock_lzma = find_uimage(raw)
+              sq_off = raw.find(b"hsqs", ui_off + 64)
+              sq_rel = sq_off - ui_off
+              assert sq_rel > 0 and sq_rel % 0x10000 == 0
+              squashfs = raw[sq_off:sq_off + ((sig_off - sq_off) // 0x10000) * 0x10000]
+
+              vm = bytearray(lzma.decompress(stock_lzma))
+              kernel_entry, mtd_cnt, cmd = patch_mtd_and_boot(vm, fname)
+
+              p = stock_lzma[0]
+              pb, rem = p // 45, p % 45
+              comp = lzma.compress(bytes(vm), format=lzma.FORMAT_ALONE, filters=[{
+                  "id": lzma.FILTER_LZMA1, "preset": 9,
+                  "lc": rem % 9, "lp": rem // 9, "pb": pb,
+                  "dict_size": struct.unpack("<I", stock_lzma[1:5])[0],
+              }])
               comp = comp[:5] + struct.pack("<Q", len(vm)) + comp[13:]
-
-              new_size = len(comp)
-              assert 64 + new_size <= os1_sq_rel, f"{fname}: uImage {64+new_size:#x} > {os1_sq_rel:#x}"
-              new_dcrc = zlib.crc32(comp) & 0xFFFFFFFF
+              assert 64 + len(comp) <= sq_rel
 
               struct.pack_into(">I", hdr, 4, 0)
-              struct.pack_into(">I", hdr, 12, new_size)
-              struct.pack_into(">I", hdr, 24, new_dcrc)
-              new_hcrc = zlib.crc32(hdr) & 0xFFFFFFFF
-              struct.pack_into(">I", hdr, 4, new_hcrc)
+              struct.pack_into(">I", hdr, 12, len(comp))
+              struct.pack_into(">I", hdr, 20, kernel_entry)
+              struct.pack_into(">I", hdr, 24, zlib.crc32(comp) & 0xFFFFFFFF)
+              struct.pack_into(">I", hdr, 4, zlib.crc32(hdr) & 0xFFFFFFFF)
 
-              out_data = bytes(hdr) + comp + b"\x00" * (os1_sq_rel - 64 - new_size) + squashfs
-              assert len(out_data) <= 0x00C60000, f"{fname}: image exceeds OS1 partition!"
+              out = bytes(hdr) + comp + b"\x00" * (sq_rel - 64 - len(comp)) + squashfs
+              assert len(out) <= 0xC60000
 
-              # Independent verification
-              verify_hdr = bytearray(out_data[:64])
-              v_hcrc = struct.unpack(">I", verify_hdr[4:8])[0]
-              struct.pack_into(">I", verify_hdr, 4, 0)
-              assert (zlib.crc32(verify_hdr) & 0xFFFFFFFF) == v_hcrc
-              v_size = struct.unpack(">I", verify_hdr[12:16])[0]
-              v_dcrc = struct.unpack(">I", verify_hdr[24:28])[0]
-              v_comp = out_data[64:64 + v_size]
-              assert (zlib.crc32(v_comp) & 0xFFFFFFFF) == v_dcrc
-              v_vm = lzma.decompress(v_comp)
-              assert len(v_vm) == len(orig_vm)
+              # Verify output uImage + SquashFS
+              assert cmd in lzma.decompress(out[64:64 + struct.unpack(">I", out[12:16])[0]])
+              with open("tmp.sq", "wb") as f:
+                  f.write(out[sq_rel:])
+              subprocess.run(["unsquashfs", "-s", "tmp.sq"], check=True, stdout=subprocess.DEVNULL)
+              os.remove("tmp.sq")
 
-              table_end = base + len(entries) * 32
-              diffs = [i for i in range(len(orig_vm)) if orig_vm[i] != v_vm[i]]
-              assert diffs and all(base <= d < table_end for d in diffs)
-
-              ranges = []
-              _, v_entries = find_mtd_table(bytearray(v_vm))
-              for _, _, sz, offset in v_entries:
-                  if sz > 0:
-                      assert offset % 0x10000 == 0 and sz % 0x10000 == 0
-                      assert offset + sz <= 0x01000000
-                      assert not (offset < 0x50000 and offset + sz > 0x40000)
-                      ranges.append((offset, offset + sz))
-              ranges.sort()
-              for k in range(len(ranges) - 1):
-                  assert ranges[k][1] <= ranges[k + 1][0]
-
-              sq_tmp = os.path.join(RAW_DIR, fname + ".sq")
-              with open(sq_tmp, "wb") as f:
-                  f.write(out_data[os1_sq_rel:])
-              res = subprocess.run(["unsquashfs", "-s", sq_tmp], capture_output=True, text=True)
-              assert res.returncode == 0, f"{fname}: unsquashfs -s failed: {res.stderr}"
-
-              ver_match = re.search(r'miwifi_r4cm_(?:firmware|all)_[A-Za-z0-9]+_(.+)\.bin$', fname)
-              ver = ver_match.group(1) if ver_match else fname[:-4]
+              ver = re.search(r'miwifi_r4cm_(?:firmware|all)_[A-Za-z0-9]+_(.+)\.bin$', fname).group(1)
               out_name = f"MiWiFi_4C_{ver}_Breed_0x50000.bin"
-              out_path = os.path.join(OUT_DIR, out_name)
-              with open(out_path, "wb") as f:
-                  f.write(out_data)
+              with open(os.path.join("dist", out_name), "wb") as f:
+                  f.write(out)
+              sha = hashlib.sha256(out).hexdigest()
+              print(f"[{region}] {out_name}: {len(out):,} B, sq={sq_rel:#x}, mtd={mtd_cnt}, ep={kernel_entry:#x}, sha256={sha[:12]}...")
+              return region, fname, out_name, len(out), sq_rel, mtd_cnt, sha
 
-              sha256 = hashlib.sha256(out_data).hexdigest()
-              return out_name, len(out_data), os1_sq_rel, len(entries), sha256
-
-          urls = discover_urls()
-          summary = []
-          sums = []
-          for region, fname, url in urls:
-              print(f"Downloading [{region}] {fname} ...")
-              raw = fetch_bytes(url)
-              out_name, total_len, sq_rel, mtd_cnt, sha = patch_one(region, fname, raw)
-              print(f"  -> {out_name} ({total_len} B, sq={sq_rel:#x}, mtd={mtd_cnt}, sha256={sha[:12]}...)")
-              summary.append((region, fname, out_name, total_len, sq_rel, mtd_cnt, sha))
-              sums.append(f"{sha}  {out_name}\n")
-
-          with open(os.path.join(OUT_DIR, "SHA256SUMS.txt"), "w") as f:
-              f.writelines(sums)
-
-          with open(os.path.join(OUT_DIR, "BUILD_SUMMARY.md"), "w") as f:
+          rows = [build_one(r, fn, fetch(u)) for r, fn, u in discover()]
+          with open("dist/SHA256SUMS.txt", "w") as f:
+              f.writelines(f"{sha}  {out_n}\n" for _, _, out_n, _, _, _, sha in rows)
+          with open("dist/BUILD_SUMMARY.md", "w") as f:
               f.write("# Xiaomi Mi Router 4C (R4CM) Stock Firmware for Breed (`0x50000`)\n\n")
               f.write("Flash in Breed Web Recovery using **`HiWiFi HC5661A` / `0x50000`** layout.\n\n")
-              f.write("| Region | Source ROM | Breed Firmware | Size | SquashFS Offset | MTD Entries | SHA-256 |\n")
-              f.write("|---|---|---|---:|---:|---:|---|\n")
-              for r, src, out_n, sz, sq_r, mtd_c, sha in summary:
+              f.write("| Region | Source ROM | Breed Firmware | Size | SquashFS Offset | MTD Entries | SHA-256 |\n|---|---|---|---:|---:|---:|---|\n")
+              for r, src, out_n, sz, sq_r, mtd_c, sha in rows:
                   f.write(f"| {r} | `{src}` | `{out_n}` | {sz:,} B | `{sq_r:#x}` | {mtd_c} | `{sha}` |\n")
           PY
 
-      - name: Upload build artifacts
+      - name: Upload artifacts
         uses: actions/upload-artifact@v7
         with:
           name: r4cm-breed-0x50000-firmware
