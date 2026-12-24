@@ -2,6 +2,12 @@ name: Build Xiaomi 4C Padavan firmware
 
 on:
   workflow_dispatch:
+  push:
+    tags:
+      - '*'
+
+permissions:
+  contents: write
 
 env:
   CONFIG_VENDOR: XIAOMI
@@ -14,7 +20,7 @@ jobs:
     defaults: { run: { shell: bash } }
     steps:
       - uses: actions/checkout@v7
-        
+
       - name: Write build.config
         run: |
           cat > build.config <<'EOF'
@@ -254,3 +260,12 @@ jobs:
             exit 1
           fi
           echo "OK: firmware $(numfmt --grouping "$fw_size") bytes <= max $(numfmt --grouping "$max_fw_size") bytes"
+
+      - name: Publish GitHub Release
+        if: startsWith(github.ref, 'refs/tags/')
+        uses: softprops/action-gh-release@v3
+        with:
+          files: |
+            ${{ env.FW_FILE_NAME }}
+            build.config
+          generate_release_notes: true
